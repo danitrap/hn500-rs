@@ -19,7 +19,9 @@ jobs:
     - name: Build
       run: cargo build --verbose
     - name: Lint
-      run: cargo clippy --all-targets -- -D warnings
+      run: |
+        rustup component add clippy
+        cargo clippy --all-targets -- -D warnings
     - name: Run tests
       run: cargo test --verbose
     - name: Test Docker Build
