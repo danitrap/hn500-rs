@@ -64,6 +64,12 @@ fn is_retryable_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
 }
 
+fn format_reqwest_error(err: reqwest::Error) -> (bool, String) {
+    let retryable = is_retryable_error(&err);
+    let detail = err.without_url().to_string();
+    (retryable, detail)
+}
+
 fn retry_backoff(attempt: u32) -> Duration {
     Duration::from_secs(BASE_BACKOFF_SECS.saturating_mul(1u64 << attempt.saturating_sub(1)))
 }
@@ -96,8 +102,8 @@ pub async fn fetch_hacker_news_from(
                     let body = match resp.text().await {
                         Ok(body) => body,
                         Err(err) => {
-                            let detail = err.without_url().to_string();
-                            if attempt < MAX_ATTEMPTS && is_retryable_error(&err) {
+                            let (retryable, detail) = format_reqwest_error(err);
+                            if attempt < MAX_ATTEMPTS && retryable {
                                 let delay = retry_backoff(attempt);
                                 log::warn!(
                                     "Error reading HN Algolia body (attempt {}/{}): {}; retrying in {}s",
@@ -132,8 +138,8 @@ pub async fn fetch_hacker_news_from(
                 return Err(ApplicationError::Fetching(detail));
             }
             Err(err) => {
-                let detail = err.without_url().to_string();
-                if attempt < MAX_ATTEMPTS && is_retryable_error(&err) {
+                let (retryable, detail) = format_reqwest_error(err);
+                if attempt < MAX_ATTEMPTS && retryable {
                     let delay = retry_backoff(attempt);
                     log::warn!(
                         "Error fetching HN Algolia (attempt {}/{}): {}; retrying in {}s",
