@@ -36,11 +36,13 @@ pub struct AlgoliaHit {
     pub num_comments: Option<u64>,
 }
 
-/// Builds a reusable `reqwest::Client` with explicit connect and request timeouts.
+/// Builds a reusable `reqwest::Client` with explicit timeouts and redirects disabled
+/// so sensitive URLs (such as the Telegram bot token endpoint) are never followed or logged.
 pub fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!(
             env!("CARGO_PKG_NAME"),
             "/",

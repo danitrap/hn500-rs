@@ -19,7 +19,12 @@ use tokio::time::{interval, Duration, MissedTickBehavior};
 
 #[tokio::main]
 async fn main() {
-    SimpleLogger::new().init().unwrap();
+    SimpleLogger::new()
+        .with_level(log::LevelFilter::Info)
+        .with_module_level("hn500_rs", log::LevelFilter::Debug)
+        .with_module_level("reqwest", log::LevelFilter::Warn)
+        .init()
+        .unwrap();
     let mut interval = interval(Duration::from_secs(60 * 10));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut hacker_news = HackerNews::new();

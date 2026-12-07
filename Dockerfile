@@ -9,7 +9,7 @@ COPY ./Cargo.lock ./Cargo.lock
 COPY ./Cargo.toml ./Cargo.toml
 
 # this build step will cache your dependencies
-RUN cargo build --release
+RUN cargo build --release --locked
 RUN rm src/*.rs
 
 # copy your source tree
@@ -17,7 +17,7 @@ COPY ./src ./src
 
 # build for release
 RUN rm -f ./target/release/deps/hn500* ./target/release/hn500-rs
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # our final base
 FROM debian:bookworm-slim AS run
