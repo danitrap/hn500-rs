@@ -11,9 +11,9 @@ use std::rc::Rc;
 /// Represents the possible errors that can occur in the application.
 pub enum ApplicationError {
     /// An error occurred while fetching the Hacker News feed.
-    Fetching,
-    /// An error occurred while parsing the Hacker News feed.
-    Parsing,
+    Fetching(String),
+    /// An error occurred while parsing the Hacker News response.
+    Parsing(String),
     /// The first run of the application is being skipped.
     SkippingFirstRun,
     /// There are no new items in the Hacker News feed.
@@ -75,6 +75,12 @@ pub struct HackerNews {
     history: VecDeque<Rc<HnItem>>,
 }
 
+impl Default for HackerNews {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HackerNews {
     /// Creates a new `HackerNews` instance.
     pub fn new() -> Self {
@@ -105,14 +111,13 @@ impl HackerNews {
     }
 
     fn add_item_if_not_exists(&mut self, item: HnItem) -> AddItemResult {
-        match self.items.contains(&item) {
-            true => AddItemResult::AlreadyExists,
-            false => {
-                let item = Rc::new(item);
-                self.items.insert(Rc::clone(&item));
-                self.history.push_front(Rc::clone(&item));
-                AddItemResult::Added(item)
-            }
+        if self.items.contains(&item) {
+            AddItemResult::AlreadyExists
+        } else {
+            let item = Rc::new(item);
+            self.items.insert(Rc::clone(&item));
+            self.history.push_front(Rc::clone(&item));
+            AddItemResult::Added(item)
         }
     }
 

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a Rust application that fetches the top 500 Hacker News stories via RSS feed and sends new stories to a Telegram chat. The application runs continuously, checking for new stories every 10 minutes while maintaining a deduplication system to track previously seen items.
+This is a Rust application that fetches the newest Hacker News stories with >=500 points via the official Algolia API and sends new stories to a Telegram chat. The application runs continuously, checking for new stories every 10 minutes while maintaining a deduplication system to track previously seen items.
 
 ## Development Commands
 
@@ -30,23 +30,23 @@ For development, use the `dotenv` feature: `cargo run --features=dotenv`
 
 ### Core Components
 - **main.rs**: Entry point with 10-minute interval loop and error handling
-- **client.rs**: Fetches RSS feed from `https://hnrss.org/newest?points=500`
-- **broadcast.rs**: Sends messages to Telegram API
+- **client.rs**: Queries `https://hn.algolia.com/api/v1/search_by_date` (`points>=500`, `tags=(story,poll)`) with explicit timeouts, HTTP status checks, and bounded exponential retries
+- **broadcast.rs**: Sends messages to Telegram API with safe error logging (without exposing the bot token)
 - **config.rs**: Environment variable configuration with optional dotenv support
 - **models.rs**: Core data structures and deduplication logic
-- **conversions.rs**: RSS to internal model conversion trait
+- **conversions.rs**: `AlgoliaHit` to internal `HnItem` conversion trait
 - **utils.rs**: HTML stripping utility
 
 ### Key Design Patterns
 - **Deduplication System**: `HackerNews` struct maintains a `HashSet` for O(1) lookups and `VecDeque` for chronological history (max 100 items)
-- **Error Handling**: Custom `ApplicationError` enum for different failure modes
-- **Async Architecture**: Uses `tokio` runtime with `reqwest::Client` reuse for HTTP efficiency
-- **Trait-based Conversions**: `ConvertibleToHnItem` trait for RSS item processing
+- **Error Handling**: Custom `ApplicationError` enum preserving underlying HTTP/network/parsing failure details
+- **Async Architecture**: Uses `tokio` runtime with a configured `reqwest::Client` (timeouts + user-agent) reused across polls
+- **Trait-based Conversions**: `ConvertibleToHnItem` trait for converting API hits into `HnItem`
 
 ### Data Flow
-1. Fetch RSS feed bytes from Hacker News
-2. Parse RSS using `rss` crate
-3. Convert RSS items to `HnItem` via trait
+1. Fetch matching stories from the Hacker News Algolia API with timeouts and retries
+2. Parse JSON response into `AlgoliaResponse`
+3. Convert `AlgoliaHit` items to `HnItem` via trait
 4. Check for new items using deduplication system
 5. Send new items to Telegram (skips first run)
 
@@ -54,9 +54,9 @@ For development, use the `dotenv` feature: `cargo run --features=dotenv`
 
 The codebase includes comprehensive unit tests in each module. Tests cover:
 - HTML stripping functionality
-- RSS to HnItem conversion
+- Algolia JSON parsing, HTTP retry classification, and backoff timing
+- `AlgoliaHit` to `HnItem` conversion and missing-field handling
 - Deduplication logic and history management
-- Edge cases for missing RSS fields
 
 Run `make gemini-test` for the full test suite including Docker build validation.
 
