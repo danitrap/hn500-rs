@@ -1,4 +1,4 @@
-FROM rust:1.87-bullseye as build
+FROM rust:1.90.0-bookworm AS build
 
 # create a new empty shell project
 RUN USER=root cargo new --bin hn500-rs
@@ -16,14 +16,17 @@ RUN rm src/*.rs
 COPY ./src ./src
 
 # build for release
-RUN rm ./target/release/deps/hn500*
+RUN rm -f ./target/release/deps/hn500* ./target/release/hn500-rs
 RUN cargo build --release
 
 # our final base
-FROM rust:1.87-bullseye as run
+FROM debian:bookworm-slim AS run
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
 
 # create a non-root user
 RUN useradd -m appuser
+WORKDIR /home/appuser
 
 # copy the build artifact from the build stage
 COPY --from=build /hn500-rs/target/release/hn500-rs .

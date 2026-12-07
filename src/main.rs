@@ -10,21 +10,28 @@ mod models;
 mod utils;
 
 use broadcast::send_telegram_message;
-use client::fetch_hacker_news;
+use client::{build_http_client, fetch_hacker_news};
 use config::Config;
 use conversions::ConvertibleToHnItem;
 use models::{ApplicationError, ApplicationError::*, HackerNews};
-use rss::Channel;
 use simple_logger::SimpleLogger;
-use tokio::time::{interval, Duration};
+use tokio::time::{interval, Duration, MissedTickBehavior};
 
 #[tokio::main]
 async fn main() {
     SimpleLogger::new().init().unwrap();
     let mut interval = interval(Duration::from_secs(60 * 10));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut hacker_news = HackerNews::new();
     let mut first_run = true;
-    let client = reqwest::Client::new();
+
+    let client = match build_http_client() {
+        Ok(client) => client,
+        Err(err) => {
+            log::error!("Error creating HTTP client: {}", err);
+            return;
+        }
+    };
 
     let config = match Config::new() {
         Ok(config) => config,
@@ -41,13 +48,12 @@ async fn main() {
 
         let items: Result<_, ApplicationError> = fetch_hacker_news(&client)
             .await
-            .map_err(|_| Fetching)
-            .and_then(|res| Channel::read_from(&res[..]).map_err(|_| Parsing))
-            .map(|channel| {
-                channel
-                    .items()
+            .map(|response| {
+                response
+                    .hits
                     .iter()
-                    .filter_map(|item| item.convert_to_hn_item())
+                    .rev()
+                    .filter_map(|hit| hit.convert_to_hn_item())
                     .collect::<Vec<_>>()
             })
             .and_then(|items| hacker_news.whats_new(items).ok_or(NoNewItems))
@@ -60,8 +66,8 @@ async fn main() {
             });
 
         match items {
-            Err(Fetching) => log::error!("Error fetching Hacker News"),
-            Err(Parsing) => log::error!("Error parsing RSS"),
+            Err(Fetching(err)) => log::error!("Error fetching Hacker News: {}", err),
+            Err(Parsing(err)) => log::error!("Error parsing Hacker News response: {}", err),
             Err(SkippingFirstRun) => {
                 log::info!("Skipping first run");
                 first_run = false;
