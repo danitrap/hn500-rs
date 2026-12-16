@@ -214,4 +214,85 @@ mod tests {
     fn it_builds_http_client() {
         assert!(build_http_client().is_ok());
     }
+
+    async fn serve_single_http_response(
+        status_line: &'static str,
+        extra_headers: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+            req
+        });
+        (format!("http://{addr}/api/v1/search_by_date"), handle)
+    }
+
+    #[tokio::test]
+    async fn it_fetches_and_parses_stories_over_http() {
+        let body = r#"{"hits":[{"objectID":"42","title":"Rust CI","url":"https://example.com","points":612,"num_comments":99}]}"#;
+        let (url, server) =
+            serve_single_http_response("200 OK", "Content-Type: application/json\r\n", body).await;
+        let client = build_http_client().unwrap();
+
+        let response = fetch_hacker_news_from(&client, &url).await;
+        let raw_request = server.await.unwrap();
+
+        assert!(raw_request.contains("numericFilters=points%3E%3D500"));
+        assert!(raw_request.contains("hitsPerPage=20"));
+        match response {
+            Ok(parsed) => {
+                assert_eq!(parsed.hits.len(), 1);
+                assert_eq!(parsed.hits[0].object_id, "42");
+                assert_eq!(parsed.hits[0].title.as_deref(), Some("Rust CI"));
+            }
+            Err(_) => panic!("expected Ok(AlgoliaResponse)"),
+        }
+    }
+
+    #[tokio::test]
+    async fn it_does_not_retry_client_errors_over_http() {
+        let (url, server) = serve_single_http_response("400 Bad Request", "", "bad request").await;
+        let client = build_http_client().unwrap();
+
+        let result = fetch_hacker_news_from(&client, &url).await;
+        let _ = server.await.unwrap();
+
+        match result {
+            Err(ApplicationError::Fetching(detail)) => assert_eq!(detail, "HTTP 400 Bad Request"),
+            _ => panic!("expected ApplicationError::Fetching(HTTP 400 Bad Request)"),
+        }
+    }
+
+    #[tokio::test]
+    async fn it_does_not_follow_redirects() {
+        let (url, server) = serve_single_http_response(
+            "302 Found",
+            "Location: http://127.0.0.1:1/should-not-follow\r\n",
+            "",
+        )
+        .await;
+        let client = build_http_client().unwrap();
+
+        let result = fetch_hacker_news_from(&client, &url).await;
+        let _ = server.await.unwrap();
+
+        match result {
+            Err(ApplicationError::Fetching(detail)) => assert_eq!(detail, "HTTP 302 Found"),
+            _ => panic!("expected redirect to return HTTP 302 Found without following"),
+        }
+    }
 }
