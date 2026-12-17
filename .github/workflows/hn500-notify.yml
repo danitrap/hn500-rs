@@ -1,0 +1,49 @@
+name: Notify OpenBot hn500
+on:
+  workflow_run:
+    workflows: [Rust]
+    branches: [master]
+    types: [completed]
+permissions: {}
+jobs:
+  notify:
+    if: github.repository == 'danitrap/hn500-rs' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.path == '.github/workflows/rust.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Send signed run ID only
+        env:
+          URL: ${{ secrets.HN500_OPENBOT_URL }}
+          KEY: ${{ secrets.HN500_OPENBOT_SECRET }}
+          RUN: ${{ github.event.workflow_run.id }}
+        shell: python
+        run: |
+          import hashlib, hmac, json, os, time, urllib.request, urllib.error, urllib.parse
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          url, key = os.environ["URL"], os.environ["KEY"]
+          if not key or urllib.parse.urlsplit(url).netloc != "signal.openbot.run" or not url.startswith("https://signal.openbot.run/"):
+              raise SystemExit("Check OpenBot configuration")
+          data = {"type":"hn500.deploy","data":{"run_id":int(os.environ["RUN"])}}
+          body = json.dumps(data, separators=(",",":")).encode()
+          delivery = "hn500-" + os.environ["GITHUB_RUN_ID"]
+          for attempt in range(3):
+              stamp = str(int(time.time()))
+              sig = hmac.new(key.encode(), stamp.encode()+b"."+delivery.encode()+b"."+body, hashlib.sha256).hexdigest()
+              req = urllib.request.Request(url, data=body, headers={
+                  "Content-Type":"application/json","X-OpenBot-Timestamp":stamp,
+                  "X-OpenBot-Delivery-Id":delivery,"X-OpenBot-Signature":"sha256="+sig})
+              try:
+                  with urllib.request.build_opener(NoRedirect).open(req, timeout=20) as res:
+                      if res.status not in (200,202):
+                          raise SystemExit("Unexpected status")
+                  print("OpenBot accepted run", os.environ["RUN"])
+                  break
+              except urllib.error.HTTPError as error:
+                  if error.code not in (429, 502, 503, 504) or attempt == 2:
+                      raise SystemExit("HTTP "+str(error.code)) from None
+              except (urllib.error.URLError, TimeoutError):
+                  if attempt == 2:
+                      raise SystemExit("Webhook unavailable") from None
+              time.sleep(2**attempt)
