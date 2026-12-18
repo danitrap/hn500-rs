@@ -7,6 +7,7 @@ mod client;
 mod config;
 mod conversions;
 mod models;
+mod observability;
 mod utils;
 
 use broadcast::send_telegram_message;
@@ -14,17 +15,41 @@ use client::{build_http_client, fetch_hacker_news};
 use config::Config;
 use conversions::ConvertibleToHnItem;
 use models::{ApplicationError, ApplicationError::*, HackerNews};
-use simple_logger::SimpleLogger;
 use tokio::time::{interval, Duration, MissedTickBehavior};
 
-#[tokio::main]
-async fn main() {
-    SimpleLogger::new()
-        .with_level(log::LevelFilter::Info)
-        .with_module_level("hn500_rs", log::LevelFilter::Debug)
-        .with_module_level("reqwest", log::LevelFilter::Warn)
-        .init()
-        .unwrap();
+fn main() {
+    #[cfg(feature = "dotenv")]
+    let _ = dotenv::dotenv();
+
+    // Initialize Sentry before building the Tokio runtime and keep the guard alive
+    // for the entire process lifetime so panics and errors flush cleanly on exit.
+    let _sentry_guard = observability::init_sentry_from_env();
+
+    observability::init_logging().unwrap();
+    log::info!(
+        "Sentry error reporting {}",
+        if _sentry_guard.is_some() {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            log::error!("Error creating Tokio runtime: {}", err);
+            return;
+        }
+    };
+
+    runtime.block_on(run());
+}
+
+async fn run() {
     let mut interval = interval(Duration::from_secs(60 * 10));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut hacker_news = HackerNews::new();
