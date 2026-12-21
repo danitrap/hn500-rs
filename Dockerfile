@@ -1,22 +1,11 @@
 FROM rust:1.100.1-bookworm AS build
 
-# create a new empty shell project
-RUN USER=root cargo new --bin hn500-rs
 WORKDIR /hn500-rs
 
-# copy over your manifests
 COPY ./Cargo.lock ./Cargo.lock
 COPY ./Cargo.toml ./Cargo.toml
-
-# this build step will cache your dependencies
-RUN cargo build --release --locked
-RUN rm src/*.rs
-
-# copy your source tree
 COPY ./src ./src
 
-# build for release
-RUN rm -f ./target/release/deps/hn500* ./target/release/hn500-rs
 RUN cargo build --release --locked
 
 # our final base
