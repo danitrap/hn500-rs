@@ -11,7 +11,7 @@ const HN_ALGOLIA_URL: &str = "https://hn.algolia.com/api/v1/search_by_date";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ATTEMPTS: u32 = 3;
-const BASE_BACKOFF_SECS: u64 = 2;
+const RETRY_BACKOFF_SECS: [u64; (MAX_ATTEMPTS - 1) as usize] = [5, 15];
 
 /// Response payload returned by the Hacker News Algolia search API.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -63,17 +63,79 @@ fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 fn is_retryable_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body() || err.is_decode()
+}
+
+fn reqwest_error_kind(err: &reqwest::Error) -> Option<String> {
+    if err.is_connect() && err.is_timeout() {
+        Some(format!("connect timeout ({}s)", CONNECT_TIMEOUT.as_secs()))
+    } else if err.is_timeout() {
+        Some(format!("timeout ({}s)", REQUEST_TIMEOUT.as_secs()))
+    } else if err.is_connect() {
+        Some("connect".to_string())
+    } else if err.is_body() {
+        Some("body".to_string())
+    } else if err.is_decode() {
+        Some("decode".to_string())
+    } else if err.is_redirect() {
+        Some("redirect".to_string())
+    } else if err.is_status() {
+        Some("status".to_string())
+    } else if err.is_request() {
+        Some("request".to_string())
+    } else if err.is_builder() {
+        Some("builder".to_string())
+    } else {
+        None
+    }
 }
 
 fn format_reqwest_error(err: reqwest::Error) -> (bool, String) {
+    let err = err.without_url();
     let retryable = is_retryable_error(&err);
-    let detail = err.without_url().to_string();
+    let kind = reqwest_error_kind(&err);
+
+    let mut causes = Vec::new();
+    let mut source = std::error::Error::source(&err);
+    while let Some(cause) = source {
+        let mut msg = cause.to_string();
+        if let Some(nested_url) = cause
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::url)
+        {
+            msg = msg.replace(&format!(" for url ({nested_url})"), "");
+            msg = msg.replace(nested_url.as_str(), "[redacted-url]");
+        }
+        if !msg.is_empty() && causes.last().map(String::as_str) != Some(msg.as_str()) {
+            causes.push(msg);
+        }
+        source = cause.source();
+    }
+
+    let top = err.to_string();
+    let detail = if !causes.is_empty() {
+        let chain = causes.join(": ");
+        match kind {
+            Some(kind) => format!("{kind}: {chain}"),
+            None => format!("{top}: {chain}"),
+        }
+    } else {
+        match kind {
+            Some(kind) if top != kind => format!("{kind}: {top}"),
+            _ => top,
+        }
+    };
+
     (retryable, detail)
 }
 
 fn retry_backoff(attempt: u32) -> Duration {
-    Duration::from_secs(BASE_BACKOFF_SECS.saturating_mul(1u64 << attempt.saturating_sub(1)))
+    let idx = attempt.saturating_sub(1) as usize;
+    let secs = RETRY_BACKOFF_SECS
+        .get(idx)
+        .copied()
+        .unwrap_or(RETRY_BACKOFF_SECS[RETRY_BACKOFF_SECS.len() - 1]);
+    Duration::from_secs(secs)
 }
 
 /// Fetches new stories from Hacker News that have >=500 points via Algolia.
@@ -204,10 +266,109 @@ mod tests {
     }
 
     #[test]
-    fn it_computes_exponential_backoff() {
-        assert_eq!(retry_backoff(1), Duration::from_secs(2));
-        assert_eq!(retry_backoff(2), Duration::from_secs(4));
-        assert_eq!(retry_backoff(3), Duration::from_secs(8));
+    fn it_computes_retry_backoff() {
+        assert_eq!(retry_backoff(1), Duration::from_secs(5));
+        assert_eq!(retry_backoff(2), Duration::from_secs(15));
+        assert_eq!(retry_backoff(3), Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn it_formats_timeout_error_with_cause_and_without_url() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/secret-path?token=supersecret");
+        let err = client.get(&url).send().await.unwrap_err();
+
+        let (retryable, detail) = format_reqwest_error(err);
+
+        assert!(retryable);
+        assert!(
+            detail.starts_with("timeout (20s): "),
+            "expected timeout prefix, got: {detail}"
+        );
+        assert!(
+            detail.to_ascii_lowercase().contains("timed out"),
+            "expected timeout cause chain, got: {detail}"
+        );
+        assert!(!detail.contains("secret-path"), "URL path leaked: {detail}");
+        assert!(!detail.contains("supersecret"), "URL query leaked: {detail}");
+    }
+
+    #[tokio::test]
+    async fn it_formats_connect_error_with_cause_chain_and_without_url() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = build_http_client().unwrap();
+        let url = format!("http://{addr}/secret-path?token=supersecret");
+        let err = client.get(&url).send().await.unwrap_err();
+
+        let (retryable, detail) = format_reqwest_error(err);
+
+        assert!(retryable);
+        assert!(
+            detail.starts_with("connect: "),
+            "expected connect prefix, got: {detail}"
+        );
+        assert!(
+            detail.contains("tcp connect error") || detail.to_ascii_lowercase().contains("refused"),
+            "expected underlying connect cause, got: {detail}"
+        );
+        assert!(!detail.contains("secret-path"), "URL path leaked: {detail}");
+        assert!(!detail.contains("supersecret"), "URL query leaked: {detail}");
+    }
+
+    #[tokio::test]
+    async fn it_formats_body_error_with_cause_and_without_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial";
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let client = build_http_client().unwrap();
+        let url = format!("http://{addr}/secret-path?token=supersecret");
+        let resp = client.get(&url).send().await.unwrap();
+        let err = resp.text().await.unwrap_err();
+        let _ = server.await;
+
+        let (retryable, detail) = format_reqwest_error(err);
+
+        assert!(retryable);
+        assert!(
+            detail.starts_with("decode: ") || detail.starts_with("body: "),
+            "expected decode/body prefix, got: {detail}"
+        );
+        assert!(
+            detail.to_ascii_lowercase().contains("end of file")
+                || detail.to_ascii_lowercase().contains("incomplete")
+                || detail.to_ascii_lowercase().contains("closed"),
+            "expected truncated body cause in chain, got: {detail}"
+        );
+        assert!(!detail.contains("secret-path"), "URL path leaked: {detail}");
+        assert!(!detail.contains("supersecret"), "URL query leaked: {detail}");
     }
 
     #[test]
